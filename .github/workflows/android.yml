@@ -1,0 +1,225 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Yamabiko stable release (latest or e.g. v300.04)'
+        type: string
+        default: latest
+        required: true
+      publish:
+        description: 'Publish a signed APK from the default branch'
+        type: boolean
+        default: false
+      emulator:
+        description: 'Run the trialexit UDP round trip on an Android emulator'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.core.outputs.tag }}
+      sha: ${{ steps.core.outputs.sha }}
+      marker: ${{ steps.core.outputs.marker }}
+      code: ${{ steps.core.outputs.code }}
+      artifact: ${{ steps.core.outputs.artifact }}
+      skip: ${{ steps.core.outputs.skip }}
+      publish: ${{ steps.core.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts -v
+      - id: core
+        name: Resolve release and check for existing builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || 'latest' }}
+          PUBLISH: ${{ github.event_name == 'schedule' || (inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+          HAS_SIGNING_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: python3 scripts/resolve_upstream.py --actions "$VERSION"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      GOWORK: 'off'
+      CORE_VERSION: ${{ needs.resolve.outputs.tag }}
+      CORE_SHA: ${{ needs.resolve.outputs.sha }}
+      BUILD_NUMBER: ${{ needs.resolve.outputs.code }}
+      NDK_VERSION: 28.2.13676358
+      AVD_IMAGE: system-images;android-30;google_apis;x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: AFK-in-RL/yamabiko
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: .upstream/yamabiko
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .upstream/yamabiko/go.mod
+          cache: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Prepare emulator on the hosted runner
+        if: inputs.emulator
+        run: |
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$tools/sdkmanager" emulator platform-tools "$AVD_IMAGE"
+          echo no | "$tools/avdmanager" create avd -n yamabiko -k "$AVD_IMAGE"
+      - name: Verify source, licenses and mobile tunnel tests
+        run: |
+          test "$(git -C .upstream/yamabiko rev-parse HEAD)" = "$CORE_SHA"
+          python3 scripts/check_upstream.py .upstream/yamabiko
+          cd .upstream/yamabiko
+          go mod verify
+          go test -mod=readonly -count=1 ./mobile
+      - name: Build Go bindings
+        env:
+          EMULATOR: ${{ inputs.emulator }}
+        run: |
+          options=()
+          if [[ "$EMULATOR" == true ]]; then options+=(--emulator); fi
+          bash scripts/build-core.sh .upstream/yamabiko "$CORE_VERSION" "${options[@]}"
+      - name: Test, lint and assemble Android
+        run: |
+          bash gradlew --no-daemon -PcoreVersion="$CORE_VERSION" -PbuildNumber="$BUILD_NUMBER" \
+            :app:testDebugUnitTest :app:lintDebug :app:assembleDebugAndroidTest \
+            :app:assembleDebug :app:assembleRelease
+      - name: Exercise Android JNI and the tunnel against trialexit
+        if: inputs.emulator
+        timeout-minutes: 10
+        run: |
+          go -C .upstream/yamabiko build -mod=readonly -o "$RUNNER_TEMP/trialexit" ./mobile/trial/tool/trialexit
+          "$ANDROID_HOME/emulator/emulator" -avd yamabiko -no-window -no-audio \
+            -no-boot-anim -no-snapshot -gpu swiftshader > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator=$!
+          "$RUNNER_TEMP/trialexit" -listen 127.0.0.1:15300 -password only-for-this-run &
+          server=$!
+          trap 'kill "$emulator" "$server" || true' EXIT
+          until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; do
+            kill -0 "$server"
+            kill -0 "$emulator" || { cat "$RUNNER_TEMP/emulator.log"; exit 1; }
+            sleep 2
+          done
+          bash gradlew --no-daemon -PcoreVersion="$CORE_VERSION" -PbuildNumber="$BUILD_NUMBER" \
+            -Pandroid.testInstrumentationRunnerArguments.trialExit=true :app:connectedDebugAndroidTest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.resolve.outputs.artifact }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.resolve.outputs.publish == 'true'
+        with:
+          name: unsigned
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 2
+          overwrite: true
+
+  release:
+    needs: [resolve, build]
+    if: >-
+      needs.resolve.outputs.publish == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      CODE: ${{ needs.resolve.outputs.code }}
+      APK: yamabiko-${{ needs.resolve.outputs.tag }}-${{ needs.resolve.outputs.code }}-arm64-v8a.apk
+    # Do not check out or run project code in the signing job.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: unsigned
+          digest-mismatch: error
+      - name: Verify package and version
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/aapt" dump badging unsigned/app-release-unsigned.apk > "$RUNNER_TEMP/badging"
+          grep -Fq "package: name='io.github.aiyou1124.yamabiko' versionCode='$CODE'" "$RUNNER_TEMP/badging"
+          grep -Eq "^native-code: 'arm64-v8a'[[:space:]]*$" "$RUNNER_TEMP/badging"
+          "$tools/zipalign" -c -P 16 4 unsigned/app-release-unsigned.apk
+      - name: Sign and verify APK
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          keystore="$RUNNER_TEMP/android.keystore"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$KS_B64" | tr -d '\r\n' | base64 --decode > "$keystore"
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+            --out "$APK" unsigned/app-release-unsigned.apk
+          unset KS_B64 KS_PASS KEY_ALIAS KEY_PASS
+          "$signer" verify --verbose --print-certs "$APK"
+          sha256sum "$APK" > SHA256SUMS
+      - name: Publish release and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARKER: ${{ needs.resolve.outputs.marker }}
+          VERSION: ${{ inputs.version || 'latest' }}
+        run: |
+          cat > notes.md <<EOF
+          Android ARM64 · versionCode $CODE
+
+          * [Yamabiko $TAG](https://github.com/AFK-in-RL/yamabiko/commit/$SHA) · [tsubasa dependency](https://github.com/AFK-in-RL/yamabiko/blob/$SHA/go.mod)
+          * [Android source](https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)
+          * [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)
+
+          Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
+
+          $MARKER
+          EOF
+          latest=true
+          if [[ "$VERSION" != latest ]]; then latest=false; fi
+          gh release create "android-$TAG-$CODE" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Yamabiko Android $TAG ($CODE)" \
+            --notes-file notes.md --latest="$latest" "$APK" SHA256SUMS
